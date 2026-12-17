@@ -46,14 +46,24 @@ def _char_trigrams(text: str) -> set[str]:
     return {s[i : i + 3] for i in range(len(s) - 2)}
 
 
-def _parse_query(query: str) -> Tuple[str, set[str], List[str], set[str], set[str], set[str]]:
+def _word_bigrams(tokens: List[str]) -> set[Tuple[str, str]]:
+    if len(tokens) < 2:
+        return set()
+    return {(tokens[i], tokens[i + 1]) for i in range(len(tokens) - 1)}
+
+
+def _parse_query(
+    query: str,
+) -> Tuple[str, set[str], List[str], set[Tuple[str, str]], set[str], set[str], set[str], set[str]]:
     qn = _normalize_text(query)
     q_tokens_list = _TOKEN_RE.findall(qn)
     q_tokens = set(q_tokens_list)
+    q_bigrams = _word_bigrams(q_tokens_list)
     q_nums = set(_NUM_RE.findall(qn))
+    q_long_nums = {x for x in q_nums if len(x) >= 2}
     q_latin = {t for t in q_tokens if _LATIN_RE.fullmatch(t) and not t.isdigit()}
     q_3grams = _char_trigrams(" ".join(q_tokens_list))
-    return qn, q_tokens, q_tokens_list, q_nums, q_latin, q_3grams
+    return qn, q_tokens, q_tokens_list, q_bigrams, q_nums, q_long_nums, q_latin, q_3grams
 
 
 def compute_text_match_features(
@@ -61,7 +71,7 @@ def compute_text_match_features(
     queries: Sequence[str],
     titles: Sequence[str],
 ) -> Dict[str, np.ndarray]:
-    """Compute fast lexical, numeric-token, char-trigram, and within-search BM25 features.
+    """Compute fast lexical, numeric-token, bigram, char-trigram, and within-search BM25 features.
 
     Assumes rows for each search_id are contiguous (true for train.csv.gz and test.csv.gz).
     """
@@ -83,17 +93,20 @@ def compute_text_match_features(
     f_tok_prec = np.zeros(n, dtype=np.float32)
     f_tok_jaccard = np.zeros(n, dtype=np.float32)
     f_order_match = np.zeros(n, dtype=np.float32)
+    f_bigram_recall = np.zeros(n, dtype=np.float32)
 
     f_num_match_ratio = np.zeros(n, dtype=np.float32)
+    f_long_num_ratio = np.zeros(n, dtype=np.float32)
     f_num_mismatch = np.zeros(n, dtype=np.float32)
     f_lat_match_ratio = np.zeros(n, dtype=np.float32)
     f_trigram_jaccard = np.zeros(n, dtype=np.float32)
     f_first_q_in_t = np.zeros(n, dtype=np.float32)
+    f_last_q_in_t = np.zeros(n, dtype=np.float32)
 
     f_bm25 = np.zeros(n, dtype=np.float32)
     f_idf_recall = np.zeros(n, dtype=np.float32)
 
-    q_cache: Dict[str, Tuple[str, set[str], List[str], set[str], set[str], set[str], float, float, str]] = {}
+    q_cache: Dict[str, tuple] = {}
 
     k1 = 1.2
     b = 0.75
@@ -114,15 +127,18 @@ def compute_text_match_features(
         if cached is None:
             q_is_miss = 1.0 if not q_raw else 0.0
             q_has_hidden = 1.0 if "[скрыто]" in q_raw else 0.0
-            qn, q_tokens, q_tokens_list, q_nums, q_latin, q_3grams = _parse_query(q_raw)
+            qn, q_tokens, q_tokens_list, q_bigrams, q_nums, q_long_nums, q_latin, q_3grams = _parse_query(q_raw)
             q_clean_joined = " ".join(q_tokens_list)
             if len(q_cache) < 100_000:
                 q_cache[q_raw] = (
-                    qn, q_tokens, q_tokens_list, q_nums, q_latin, q_3grams,
+                    qn, q_tokens, q_tokens_list, q_bigrams, q_nums, q_long_nums, q_latin, q_3grams,
                     q_is_miss, q_has_hidden, q_clean_joined
                 )
         else:
-            qn, q_tokens, q_tokens_list, q_nums, q_latin, q_3grams, q_is_miss, q_has_hidden, q_clean_joined = cached
+            (
+                qn, q_tokens, q_tokens_list, q_bigrams, q_nums, q_long_nums, q_latin, q_3grams,
+                q_is_miss, q_has_hidden, q_clean_joined
+            ) = cached
 
         ql = float(len(q_clean_joined))
         qw = float(len(q_tokens_list))
@@ -172,12 +188,19 @@ def compute_text_match_features(
                 f_tok_prec[j] = n_inter / float(len(t_tokens))
                 f_tok_jaccard[j] = n_inter / union_len if union_len > 0 else 0.0
 
-                # Pad with spaces so partial-token substrings (e.g. "1" in "13") do not match
                 if q_clean_joined and f" {q_clean_joined} " in f" {t_clean_joined} ":
                     f_exact_sub[j] = 1.0
 
                 if q_tokens_list[0] in t_tokens:
                     f_first_q_in_t[j] = 1.0
+                if q_tokens_list[-1] in t_tokens:
+                    f_last_q_in_t[j] = 1.0
+
+                if q_bigrams:
+                    t_bg = _word_bigrams(t_tokens_list)
+                    f_bigram_recall[j] = len(q_bigrams & t_bg) / float(len(q_bigrams)) if t_bg else 0.0
+                else:
+                    f_bigram_recall[j] = -1.0
 
                 pos = 0
                 matched_in_order = 0
@@ -198,8 +221,13 @@ def compute_text_match_features(
                     f_num_match_ratio[j] = num_inter / float(len(q_nums))
                     if t_nums and num_inter == 0:
                         f_num_mismatch[j] = 1.0
+                    if q_long_nums:
+                        f_long_num_ratio[j] = len(q_long_nums & t_nums) / float(len(q_long_nums))
+                    else:
+                        f_long_num_ratio[j] = -1.0
                 else:
                     f_num_match_ratio[j] = -1.0
+                    f_long_num_ratio[j] = -1.0
 
                 if q_latin:
                     t_lat = {t for t in t_tokens if _LATIN_RE.fullmatch(t) and not t.isdigit()}
@@ -213,7 +241,9 @@ def compute_text_match_features(
                     tri_union = len(q_3grams) + len(t_3grams) - tri_inter
                     f_trigram_jaccard[j] = tri_inter / float(tri_union) if tri_union > 0 else 0.0
             else:
+                f_bigram_recall[j] = 0.0 if q_bigrams else -1.0
                 f_num_match_ratio[j] = 0.0 if q_nums else -1.0
+                f_long_num_ratio[j] = 0.0 if q_long_nums else -1.0
                 f_lat_match_ratio[j] = 0.0 if q_latin else -1.0
 
         if q_tokens and total_dl > 0:
@@ -264,11 +294,14 @@ def compute_text_match_features(
         "qt_tok_prec": f_tok_prec,
         "qt_tok_jaccard": f_tok_jaccard,
         "qt_order_match": f_order_match,
+        "qt_bigram_recall": f_bigram_recall,
         "qt_num_match_ratio": f_num_match_ratio,
+        "qt_long_num_ratio": f_long_num_ratio,
         "qt_num_mismatch": f_num_mismatch,
         "qt_lat_match_ratio": f_lat_match_ratio,
         "qt_trigram_jaccard": f_trigram_jaccard,
         "qt_first_tok_in_t": f_first_q_in_t,
+        "qt_last_tok_in_t": f_last_q_in_t,
         "qt_bm25": f_bm25,
         "qt_idf_recall": f_idf_recall,
     }
@@ -312,27 +345,51 @@ def load_raw_dataframe(csv_gz_path: str, is_train: bool = True) -> pd.DataFrame:
     return df
 
 
-def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd.DataFrame, List[str]]:
-    """Build tabular, within-search relative, and lexical matching features (excludes day/IDs/target)."""
+def _weighted_pos_price_diff(
+    log_price: np.ndarray,
+    is_zero: np.ndarray,
+    weights: np.ndarray,
+    sid_codes: np.ndarray,
+) -> np.ndarray:
+    """Compute log_price - weighted mean of positive prices in each search (NaN if no positive prices/weights)."""
+    valid = (~is_zero) & np.isfinite(log_price) & np.isfinite(weights) & (weights > 0)
+    w = np.where(valid, weights.astype(np.float64), 0.0)
+    wp = w * np.where(valid, log_price.astype(np.float64), 0.0)
+    w_sum = np.bincount(sid_codes, weights=w)[sid_codes]
+    wp_sum = np.bincount(sid_codes, weights=wp)[sid_codes]
+    has_w = (~is_zero) & (w_sum > 1e-8)
+    w_mean = np.where(has_w, wp_sum / np.where(has_w, w_sum, 1.0), np.nan)
+    return np.where(has_w, log_price - w_mean, np.nan).astype(np.float32)
+
+
+def build_features(
+    df: pd.DataFrame,
+    add_text_features: bool = True,
+    include_raw_history: bool = True,
+) -> Tuple[pd.DataFrame, List[str]]:
+    """Build tabular, within-search relative, and lexical matching features without DataFrame fragmentation."""
     from src.ranking_utils import ensure_contiguous_groups
 
     sid_codes = ensure_contiguous_groups(df["search_id"])
-    out = pd.DataFrame(index=df.index)
+    cols: Dict[str, np.ndarray] = {}
 
     pctr = df["pctr"].to_numpy(dtype=np.float32)
     pctr_clip = np.clip(pctr, 1e-6, 1.0 - 1e-6)
     price = df["price"].to_numpy(dtype=np.float32)
     age = df["item_age_days"].to_numpy(dtype=np.float32)
+    is_zero_price = price <= 0
+    log_price = np.log1p(np.clip(price, 0.0, None)).astype(np.float32)
+    log_age = np.log1p(np.clip(age, 0.0, None)).astype(np.float32)
 
-    out["pctr"] = pctr
-    out["pctr_logit"] = np.log(pctr_clip / (1.0 - pctr_clip)).astype(np.float32)
-    out["price_is_zero"] = (price <= 0).astype(np.float32)
-    out["log_price"] = np.log1p(np.clip(price, 0.0, None)).astype(np.float32)
-    out["log_age"] = np.log1p(np.clip(age, 0.0, None)).astype(np.float32)
-    out["item_age_days"] = age
+    cols["pctr"] = pctr
+    cols["pctr_logit"] = np.log(pctr_clip / (1.0 - pctr_clip)).astype(np.float32)
+    cols["price_is_zero"] = is_zero_price.astype(np.float32)
+    cols["log_price"] = log_price
+    cols["log_age"] = log_age
+    cols["item_age_days"] = age
 
-    out["category"] = df["category"].to_numpy(dtype=np.int32)
-    out["location_id"] = df["location_id"].to_numpy(dtype=np.int32)
+    cols["category"] = df["category"].to_numpy(dtype=np.int32)
+    cols["location_id"] = df["location_id"].to_numpy(dtype=np.int32)
 
     uv = df["user_views_7d"].to_numpy(dtype=np.float32)
     uiv = df["user_item_views_7d"].to_numpy(dtype=np.float32)
@@ -342,36 +399,42 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
     uls = df["user_logcat_view_share_7d"].to_numpy(dtype=np.float32)
     pv = df["price_vs_user_logcat_median_7d"].to_numpy(dtype=np.float32)
 
-    out["user_known"] = df["user_known"].to_numpy(dtype=np.float32)
-    out["user_history_present"] = df["user_history_present"].to_numpy(dtype=np.float32)
-    out["log_user_views_7d"] = np.log1p(np.clip(uv, 0.0, None))
-    out["user_item_views_7d"] = uiv
-    out["user_item_seen"] = (np.nan_to_num(uiv, nan=0.0) > 0).astype(np.float32)
-    out["log_user_logcat_views_7d"] = np.log1p(np.clip(ulv, 0.0, None))
-    out["user_logcat_view_share_7d"] = uls
-    out["user_item_hours_since_view"] = uih
-    out["user_logcat_hours_since_view"] = ulh
-    out["log_user_logcat_median_price"] = np.log1p(
+    cols["user_known"] = df["user_known"].to_numpy(dtype=np.float32)
+    cols["user_history_present"] = df["user_history_present"].to_numpy(dtype=np.float32)
+    cols["user_item_views_7d"] = uiv
+    cols["user_item_seen"] = (np.nan_to_num(uiv, nan=0.0) > 0).astype(np.float32)
+    cols["log_user_logcat_views_7d"] = np.log1p(np.clip(ulv, 0.0, None))
+    cols["user_logcat_view_share_7d"] = uls
+    cols["log_user_logcat_median_price"] = np.log1p(
         np.clip(df["user_logcat_median_view_price_7d"].to_numpy(dtype=np.float32), 0.0, None)
     )
-    out["price_vs_user_logcat_median_7d"] = pv
-    out["abs_price_vs_user_logcat_median_7d"] = np.abs(pv).astype(np.float32)
+    cols["price_vs_user_logcat_median_7d"] = pv
+    cols["abs_price_vs_user_logcat_median_7d"] = np.abs(pv).astype(np.float32)
+
+    if include_raw_history:
+        cols["log_user_views_7d"] = np.log1p(np.clip(uv, 0.0, None))
+        cols["user_item_hours_since_view"] = uih
+        cols["user_logcat_hours_since_view"] = ulh
+        cols["item_age_hours_minus_view"] = (age * np.float32(24.0) - uih).astype(np.float32)
 
     uiv_0 = np.nan_to_num(uiv, nan=0.0)
     ulv_0 = np.nan_to_num(ulv, nan=0.0)
     uv_0 = np.nan_to_num(uv, nan=0.0)
-    out["uiv_share_of_user"] = (uiv_0 / (uv_0 + 1.0)).astype(np.float32)
-    out["uiv_share_of_logcat"] = (uiv_0 / (ulv_0 + 1.0)).astype(np.float32)
-    out["has_logcat_views"] = (ulv_0 > 0).astype(np.float32)
-    out["item_age_hours_minus_view"] = (age * np.float32(24.0) - uih).astype(np.float32)
-    out["pctr_x_uiv"] = (pctr * np.log1p(uiv_0)).astype(np.float32)
-    out["pctr_x_logcat_share"] = (pctr * np.nan_to_num(uls, nan=0.0)).astype(np.float32)
+    cols["uiv_share_of_user"] = (uiv_0 / (uv_0 + 1.0)).astype(np.float32)
+    cols["uiv_share_of_logcat"] = (uiv_0 / (ulv_0 + 1.0)).astype(np.float32)
+    cols["has_logcat_views"] = (ulv_0 > 0).astype(np.float32)
+    cols["pctr_x_uiv"] = (pctr * np.log1p(uiv_0)).astype(np.float32)
+    cols["pctr_x_logcat_share"] = (pctr * np.nan_to_num(uls, nan=0.0)).astype(np.float32)
 
     counts = np.bincount(sid_codes)
-    out["search_size"] = counts[sid_codes].astype(np.float32)
-    sid_key = pd.Series(sid_codes, index=df.index)
+    cols["search_size"] = counts[sid_codes].astype(np.float32)
 
-    grp = out.groupby(sid_key, sort=False)
+    # Assemble base DataFrame cleanly once for fast groupby operations
+    base_df = pd.DataFrame(cols, index=df.index)
+    sid_key = pd.Series(sid_codes, index=df.index)
+    grp = base_df.groupby(sid_key, sort=False)
+
+    rel_cols: Dict[str, np.ndarray] = {}
     for col in [
         "pctr",
         "pctr_logit",
@@ -385,29 +448,44 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
         std = g_col.transform("std").fillna(0.0).to_numpy(dtype=np.float32)
         c_max = g_col.transform("max").to_numpy(dtype=np.float32)
         c_min = g_col.transform("min").to_numpy(dtype=np.float32)
-        vals = out[col].to_numpy(dtype=np.float32)
+        vals = cols[col]
         is_na = np.isnan(vals)
 
-        out[f"{col}_diff_mean"] = (vals - mean).astype(np.float32)
-        out[f"{col}_diff_max"] = (vals - c_max).astype(np.float32)
+        rel_cols[f"{col}_diff_mean"] = (vals - mean).astype(np.float32)
+        rel_cols[f"{col}_diff_max"] = (vals - c_max).astype(np.float32)
         z = np.where(std > 1e-6, (vals - mean) / np.where(std > 1e-6, std, 1.0), 0.0)
-        out[f"{col}_zscore"] = np.where(is_na, np.nan, z).astype(np.float32)
-        out[f"{col}_pct_rank"] = g_col.rank(pct=True, method="average", na_option="keep").to_numpy(dtype=np.float32)
+        rel_cols[f"{col}_zscore"] = np.where(is_na, np.nan, z).astype(np.float32)
+        rel_cols[f"{col}_pct_rank"] = g_col.rank(pct=True, method="average", na_option="keep").to_numpy(dtype=np.float32)
         if col in ("pctr", "log_price"):
             span = c_max - c_min
             mm = np.where(span > 1e-6, (vals - c_min) / np.where(span > 1e-6, span, 1.0), 0.5)
-            out[f"{col}_minmax"] = np.where(is_na, np.nan, mm).astype(np.float32)
+            rel_cols[f"{col}_minmax"] = np.where(is_na, np.nan, mm).astype(np.float32)
+        if col == "pctr":
+            rel_cols["pctr_ratio_top1"] = (vals / (c_max + np.float32(1e-4))).astype(np.float32)
 
-    # Relative recency inside search cancels the 7d user-history shift between train and test
-    ulh_min = grp["user_logcat_hours_since_view"].transform("min").to_numpy(dtype=np.float32)
-    out["ulh_diff_search_min"] = (ulh - ulh_min).astype(np.float32)
+    # Shift-invariant relative recency & top-logcat flag inside search
+    ulh_series = pd.Series(ulh, index=df.index)
+    ulh_min = ulh_series.groupby(sid_key, sort=False).transform("min").to_numpy(dtype=np.float32)
+    rel_cols["ulh_diff_search_min"] = (ulh - ulh_min).astype(np.float32)
 
-    pos_price = out["log_price"].where(out["price_is_zero"] == 0, np.nan)
+    ulv_series = pd.Series(ulv_0, index=df.index)
+    ulv_max = ulv_series.groupby(sid_key, sort=False).transform("max").to_numpy(dtype=np.float32)
+    rel_cols["user_logcat_is_top"] = ((ulv_0 > 0) & (ulv_0 >= ulv_max - 1e-6)).astype(np.float32)
+
+    pv_series = pd.Series(pv, index=df.index)
+    rel_cols["price_vs_user_logcat_median_7d_pct_rank"] = (
+        pv_series.groupby(sid_key, sort=False).rank(pct=True, method="average", na_option="keep").to_numpy(dtype=np.float32)
+    )
+
+    pos_price = base_df["log_price"].where(base_df["price_is_zero"] == 0, np.nan)
     pos_med = pos_price.groupby(sid_key, sort=False).transform("median").to_numpy(dtype=np.float32)
-    out["log_price_diff_pos_median"] = (out["log_price"].to_numpy(dtype=np.float32) - pos_med).astype(np.float32)
+    rel_cols["log_price_diff_pos_median"] = (log_price - pos_med).astype(np.float32)
+    rel_cols["log_price_diff_pctr_weighted"] = _weighted_pos_price_diff(log_price, is_zero_price, pctr, sid_codes)
 
-    out["pctr_rank_desc"] = grp["pctr"].rank(ascending=False, method="min").to_numpy(dtype=np.float32)
-    out["rank_diff_pctr_price"] = (out["pctr_pct_rank"] - out["log_price_pct_rank"]).astype(np.float32)
+    rel_cols["pctr_rank_desc"] = grp["pctr"].rank(ascending=False, method="min").to_numpy(dtype=np.float32)
+    rel_cols["rank_diff_pctr_price"] = (rel_cols["pctr_pct_rank"] - rel_cols["log_price_pct_rank"]).astype(np.float32)
+
+    parts = [base_df, pd.DataFrame(rel_cols, index=df.index)]
 
     if add_text_features:
         txt_dict = compute_text_match_features(
@@ -415,15 +493,18 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
             df["query"].tolist(),
             df["title"].tolist(),
         )
-        for k, arr in txt_dict.items():
-            out[k] = arr
-
-        t_grp = out.groupby(sid_key, sort=False)
+        txt_df = pd.DataFrame(txt_dict, index=df.index)
+        t_grp = txt_df.groupby(sid_key, sort=False)
+        txt_rel: Dict[str, np.ndarray] = {}
         for col in ["qt_tok_jaccard", "qt_tok_recall", "qt_trigram_jaccard", "qt_bm25", "qt_idf_recall"]:
             g_col = t_grp[col]
             mean = g_col.transform("mean").to_numpy(dtype=np.float32)
-            out[f"{col}_diff_mean"] = (out[col].to_numpy(dtype=np.float32) - mean).astype(np.float32)
-            out[f"{col}_pct_rank"] = g_col.rank(pct=True, method="average").to_numpy(dtype=np.float32)
+            txt_rel[f"{col}_diff_mean"] = (txt_dict[col] - mean).astype(np.float32)
+            txt_rel[f"{col}_pct_rank"] = g_col.rank(pct=True, method="average").to_numpy(dtype=np.float32)
+        txt_rel["log_price_diff_bm25_weighted"] = _weighted_pos_price_diff(
+            log_price, is_zero_price, txt_dict["qt_bm25"], sid_codes
+        )
+        parts.extend([txt_df, pd.DataFrame(txt_rel, index=df.index)])
 
-    feature_cols = list(out.columns)
-    return out, feature_cols
+    out = pd.concat(parts, axis=1)
+    return out, list(out.columns)

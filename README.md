@@ -2,7 +2,7 @@
 
 Решение задачи ранжирования объявлений в поисковой выдаче Avito ([репозиторий](https://github.com/andreykl28/bootcamp)). Здесь находятся скрипты для расчёта признаков, обучения моделей, инференса, упаковки ответа и ноутбуки для запуска в Google Colab.
 
-> **Где всё запускается:** локально без установки ML-библиотек запускаются только pure-Python тесты метрики (`tests/test_metrics.py`). Расчёт эмбеддингов на Tesla T4, кросс-валидация и обучение моделей рассчитаны на Google Colab с данными на Google Drive, поэтому зафиксированные значения CV/LB появятся после прогона ноутбуков в Colab.
+> **Где всё запускается:** локально без установки ML-библиотек запускаются pure-Python тесты метрики (`tests/test_metrics.py`). Расчёт эмбеддингов, обучение cross-encoder и ансамблей выполняются в Google Colab (Tesla T4) с данными на Google Drive. Зафиксированные результаты v1: `Day 4 Baseline = 0.285615`, `5-fold LODO OOF = 0.319147`, `Stepik LB = 0.38984282` (10 466 выдач).
 
 ## Задача и метрика
 
@@ -22,16 +22,18 @@
 ├── requirements.txt
 ├── notebooks/
 │   ├── 01_colab_baseline.ipynb        # Быстрый бейзлайн (LightGBM LambdaRank) в Colab
-│   └── 02_colab_full_pipeline.ipynb   # Полный пайплайн: эмбеддинги на T4 + ансамбль (LODO CV)
+│   ├── 02_colab_full_pipeline.ipynb   # v1 пайплайн: rubert-tiny2 + 4-модельный ансамбль
+│   └── 03_colab_v2.ipynb              # v2 пайплайн: E5 + Listwise Cross-Encoder + 5-модельный ансамбль
 ├── src/
 │   ├── __init__.py
 │   ├── metrics.py                     # Точный NDCG@10 (pure Python + grouped NumPy)
 │   ├── ranking_utils.py               # Смежность групп, фильтрация, z-score, dtypes, упаковка ответа
 │   ├── features.py                    # Табличные, внутрипоисковые и лексические / BM25-признаки
 │   ├── transductive.py                # Target-free агрегаты по item_id, category, location_id
-│   ├── embed_t4.py                    # Кэширование FP16-эмбеддингов (rubert-tiny2) на T4 GPU
+│   ├── embed_t4.py                    # Кэширование FP16-эмбеддингов (rubert-tiny2 / me5-small) на T4 GPU
+│   ├── cross_encoder_t4.py            # 5-fold LODO Listwise Cross-Encoder на Top-20 кандидатах (T4 GPU)
 │   ├── train_baseline.py              # Бейзлайн LightGBM LambdaRank (holdout или 5-fold CV)
-│   └── train_ensemble.py              # 4-модельный ансамбль (LGB/XGB/CatBoost/EGain) + блендинг
+│   └── train_ensemble.py              # Ансамбль (LGB/XGB/CatBoost QuerySoftMax+YetiRank/EGain) + бленд
 └── tests/
     └── test_metrics.py                # Pure-Python unit-тесты для compute_ndcg_at_10
 ```
@@ -83,19 +85,33 @@ python -m src.embed_t4 \
   --batch-size 512
 ```
 
-### 3. Ансамбль (`src.train_ensemble`)
+### 3. Cross-Encoder на Top-20 кандидатах (`src.cross_encoder_t4`)
 
-Параметр `--cv`: `lodo5` (по умолчанию) или `holdout`. Через `--models` можно задать любое подмножество из `lgb_rank,xgb_rank,cb_rank,lgb_egain`; `--emb-dir` опционален.
+Дообучает 5-fold LODO listwise Cross-Encoder (`cointegrated/rubert-tiny2`) на топ-20 кандидатах от v1 и сохраняет `train_ce.npz` и `test_ce.npz`.
+
+```bash
+python -m src.cross_encoder_t4 \
+  --data-dir "DS Bootcamp Classic ML + LLM 27w1" \
+  --v1-out-dir outputs/ensemble_lodo5 \
+  --out-dir cache/ce_rubert_tiny2 \
+  --cv lodo5
+```
+
+### 4. Ансамбль (`src.train_ensemble`)
+
+Параметр `--cv`: `lodo5` (по умолчанию) или `holdout`. Через `--models` можно задать любое подмножество из `lgb_rank,xgb_rank,cb_rank,cb_yeti,xgb_egain,lgb_egain`; `--emb-dir`, `--extra-emb-dirs` и `--ce-dir` опциональны.
 
 ```bash
 python -m src.train_ensemble \
   --data-dir "DS Bootcamp Classic ML + LLM 27w1" \
-  --out-dir outputs/ensemble \
+  --out-dir outputs/ensemble_v2 \
   --emb-dir cache/rubert_tiny2 \
+  --extra-emb-dirs cache/me5_small \
+  --ce-dir cache/ce_rubert_tiny2 \
   --cv lodo5
 ```
 
-### 4. Локальные unit-тесты
+### 5. Локальные unit-тесты
 
 Запускаются из корня репозитория без установки пакетов из `requirements.txt`:
 
