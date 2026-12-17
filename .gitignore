@@ -1,0 +1,26 @@
+# Raw datasets and generated artifacts
+DS Bootcamp Classic ML + LLM 27w1/
+data/
+outputs/
+cache/
+*.csv
+*.csv.gz
+*.parquet
+*.npy
+*.npz
+*.pkl
+*.joblib
+*.lgb
+*.cbm
+*.xgb
+submission-top10.txt
+
+# Python & environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store

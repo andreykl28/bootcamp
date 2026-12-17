@@ -1,0 +1,10 @@
+numpy>=1.26
+pandas>=2.1
+scikit-learn>=1.4
+lightgbm>=4.3
+catboost>=1.2
+xgboost>=2.0
+torch>=2.2
+transformers>=4.40
+sentence-transformers>=2.7
+tqdm>=4.66
