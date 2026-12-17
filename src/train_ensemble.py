@@ -277,6 +277,7 @@ def run_ensemble(
 
     y_all = train_raw["target"].to_numpy(dtype=np.int8)
     days_all = train_raw["day"].to_numpy(dtype=np.int16)
+    pctr_all = train_raw["pctr"].to_numpy(dtype=np.float32)
     tr_sids = train_raw["search_id"]
     tr_iids = train_raw["item_id"].to_numpy()
     te_sids = test_raw["search_id"]
@@ -360,16 +361,24 @@ def run_ensemble(
     eval_items = tr_iids[eval_mask]
     eval_y = y_all[eval_mask]
 
+    pctr_sc, _ = compute_ndcg_at_10_grouped_numpy(eval_grp, eval_items, eval_y, pctr_all[eval_mask])
+    print(f"\n=== OOF Evaluation (pctr baseline = {pctr_sc:.6f}) ===")
     oof_norm: Dict[str, np.ndarray] = {}
     test_norm: Dict[str, np.ndarray] = {}
-    print("\n=== OOF Evaluation ===")
     for name in model_names:
         raw_sc, n_pos = compute_ndcg_at_10_grouped_numpy(eval_grp, eval_items, eval_y, oof_preds[name][eval_mask])
-        print(f"  {name:12s}: NDCG@10 = {raw_sc:.6f} ({n_pos} pos searches)")
+        print(f"  {name:12s}: NDCG@10 = {raw_sc:.6f} (delta={raw_sc - pctr_sc:+.6f}, {n_pos} pos searches)")
         oof_norm[name] = within_search_zscore(oof_preds[name], tr_sid_codes)
         test_norm[name] = within_search_zscore(test_preds[name], te_sid_codes)
 
     weights = optimize_blend_weights(oof_norm, eval_mask, eval_grp, eval_items, eval_y)
+    oof_blend = sum(w * oof_norm[n] for n, w in weights.items())
+    for d in folds:
+        dm = days_all == d
+        d_grp = get_group_sizes(tr_sids.loc[dm])
+        d_pctr, _ = compute_ndcg_at_10_grouped_numpy(d_grp, tr_iids[dm], y_all[dm], pctr_all[dm])
+        d_ens, _ = compute_ndcg_at_10_grouped_numpy(d_grp, tr_iids[dm], y_all[dm], oof_blend[dm])
+        print(f"  [Day {d}] pctr={d_pctr:.6f} -> ensemble={d_ens:.6f} ({d_ens - d_pctr:+.6f})")
 
     # Save raw OOF and test predictions for post-processing experiments
     np.savez_compressed(out_dir / "oof_preds.npz", **{f"{k}": v for k, v in oof_preds.items()})
