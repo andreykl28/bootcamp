@@ -5,23 +5,24 @@
 ## Структура проекта
 
 - `src/metrics.py` — точная реализация метрики `NDCG@10` (сортировка по убыванию `score`, при равенстве — лексикографически меньший `item_id`, игнорирование выдач без `target > 0`).
-- `src/features.py` — генератор табличных, внутрипоисковых (rank / z-score / diff) и лексических (`query` vs `title`) признаков в `float32`.
-- `src/train_baseline.py` — пайплайн обучения LightGBM `LambdaRank` (`label_gain=[0, 1, 2, 3]`), валидации (holdout по дню 4 или 5-fold Leave-One-Day-Out CV) и упаковки ответа.
-- `notebooks/01_colab_baseline.ipynb` — ноутбук для запуска на Google Colab (в т.ч. через расширение Google Colab в VS Code), подтягивающий код из GitHub и данные с Google Drive.
+- `src/features.py` — табличные, внутрипоисковые (rank / z-score / diff), shift-инвариантные, лексические и внутрипоисковые BM25-признаки (`float32`).
+- `src/transductive.py` — leak-free агрегаты без таргета по `item_id`, `category`, `(category, location_id)` across train+test.
+- `src/embed_t4.py` — расчёт семантических косинусных признаков `query`–`title` и контекста выдачи на GPU Tesla T4 (`cointegrated/rubert-tiny2`, FP16).
+- `src/train_baseline.py` — быстрый бейзлайн на LightGBM `LambdaRank` (`label_gain=[0, 1, 2, 3]`).
+- `src/train_ensemble.py` — 5-fold Leave-One-Day-Out обучение ансамбля (`LightGBM LambdaRank`, `XGBoost rank:ndcg`, `CatBoost QuerySoftMax`, `LightGBM Expected Gain`), подбор весов по OOF `NDCG@10` и упаковка ответа.
+- `notebooks/01_colab_baseline.ipynb` — быстрый бейзлайн для VS Code + Colab.
+- `notebooks/02_colab_full_pipeline.ipynb` — полный пайплайн (эмбеддинги на T4 + 4-модельный ансамбль).
 
-## Быстрый старт (VS Code + Colab + Google Drive)
+## Запуск (VS Code + Colab + Google Drive)
 
-1. Загрузите папку с данными (`train.csv.gz`, `test.csv.gz`, `sample_submission.csv`, `pack_submission.py`) на Google Drive, например в `MyDrive/avito_bootcamp/data/`.
-2. Откройте `notebooks/01_colab_baseline.ipynb` в VS Code, подключите ядро Google Colab (желательно с GPU T4 / High-RAM).
-3. Укажите URL этого GitHub-репозитория в `REPO_URL` и путь к данным на Drive в `DATA_DIR`.
-4. Запустите ячейки последовательно: на выходе получится `submission.csv` и упакованный `submission-top10.txt`.
+1. Данные (`train.csv.gz`, `test.csv.gz`, `sample_submission.csv`, `pack_submission.py`) размещаются на Google Drive в `MyDrive/avito_bootcamp/DS Bootcamp Classic ML + LLM 27w1/`.
+2. Откройте `notebooks/01_colab_baseline.ipynb` (для быстрого теста) или `notebooks/02_colab_full_pipeline.ipynb` (для полного решения) в VS Code и выберите ядро Google Colab (Tesla T4 GPU).
+3. Ноутбук сам подтянет актуальный код из `https://github.com/andreykl28/bootcamp.git`, смонтирует Drive, обучит модели и сохранит `submission.csv` и `submission-top10.txt`.
 
 ## Локальный запуск (CLI)
 
 ```bash
 pip install -r requirements.txt
-python -m src.train_baseline \
-  --data-dir "DS Bootcamp Classic ML + LLM 27w1" \
-  --out-dir outputs/baseline_lgb \
-  --mode holdout
+python -m src.embed_t4 --data-dir "DS Bootcamp Classic ML + LLM 27w1" --out-dir cache/rubert_tiny2
+python -m src.train_ensemble --data-dir "DS Bootcamp Classic ML + LLM 27w1" --out-dir outputs/ensemble --emb-dir cache/rubert_tiny2 --cv lodo5
 ```

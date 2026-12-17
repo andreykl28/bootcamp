@@ -1,9 +1,10 @@
-"""Memory-efficient tabular and lexical feature engineering for search ranking."""
+"""Memory-efficient tabular, within-search BM25, and lexical feature engineering."""
 
 from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
@@ -60,9 +61,9 @@ def compute_text_match_features(
     queries: Sequence[str],
     titles: Sequence[str],
 ) -> Dict[str, np.ndarray]:
-    """Compute fast lexical, numeric-token, and character-trigram query-title features.
+    """Compute fast lexical, numeric-token, char-trigram, and within-search BM25 features.
 
-    Caches query parsing across consecutive rows of the same search_id.
+    Assumes rows for each search_id are contiguous (true for train.csv.gz and test.csv.gz).
     """
     n = len(search_ids)
     f_q_missing = np.zeros(n, dtype=np.float32)
@@ -89,117 +90,160 @@ def compute_text_match_features(
     f_trigram_jaccard = np.zeros(n, dtype=np.float32)
     f_first_q_in_t = np.zeros(n, dtype=np.float32)
 
-    prev_sid = None
-    q_raw_prev = ""
-    qn = ""
-    q_tokens: set[str] = set()
-    q_tokens_list: List[str] = []
-    q_nums: set[str] = set()
-    q_latin: set[str] = set()
-    q_3grams: set[str] = set()
-    q_has_hidden = 0.0
-    q_is_miss = 0.0
-    q_clean_joined = ""
+    f_bm25 = np.zeros(n, dtype=np.float32)
+    f_idf_recall = np.zeros(n, dtype=np.float32)
 
-    # Small LRU-style dict for repeated queries even if non-contiguous
     q_cache: Dict[str, Tuple[str, set[str], List[str], set[str], set[str], set[str], float, float, str]] = {}
 
-    for idx in range(n):
+    k1 = 1.2
+    b = 0.75
+
+    idx = 0
+    while idx < n:
         sid = search_ids[idx]
-        if sid != prev_sid:
-            prev_sid = sid
-            q_raw = queries[idx]
-            if q_raw != q_raw_prev or idx == 0:
-                q_raw_prev = q_raw
-                cached = q_cache.get(q_raw)
-                if cached is None:
-                    q_is_miss = 1.0 if not q_raw else 0.0
-                    q_has_hidden = 1.0 if "[скрыто]" in q_raw else 0.0
-                    qn, q_tokens, q_tokens_list, q_nums, q_latin, q_3grams = _parse_query(q_raw)
-                    q_clean_joined = " ".join(q_tokens_list)
-                    if len(q_cache) < 100_000:
-                        q_cache[q_raw] = (
-                            qn, q_tokens, q_tokens_list, q_nums, q_latin, q_3grams,
-                            q_is_miss, q_has_hidden, q_clean_joined
-                        )
-                else:
-                    qn, q_tokens, q_tokens_list, q_nums, q_latin, q_3grams, q_is_miss, q_has_hidden, q_clean_joined = cached
+        end = idx + 1
+        while end < n and search_ids[end] == sid:
+            end += 1
 
-        t_raw = titles[idx]
-        t_is_miss = 1.0 if not t_raw else 0.0
-        t_has_hidden = 1.0 if (t_raw and "[скрыто]" in t_raw) else 0.0
-
-        f_q_missing[idx] = q_is_miss
-        f_t_missing[idx] = t_is_miss
-        f_q_hidden[idx] = q_has_hidden
-        f_t_hidden[idx] = t_has_hidden
-
-        tn = _normalize_text(t_raw)
-        t_tokens_list = _TOKEN_RE.findall(tn)
-        t_tokens = set(t_tokens_list)
-        t_clean_joined = " ".join(t_tokens_list)
+        # Parse query once per search_id block
+        q_raw = queries[idx]
+        cached = q_cache.get(q_raw)
+        if cached is None:
+            q_is_miss = 1.0 if not q_raw else 0.0
+            q_has_hidden = 1.0 if "[скрыто]" in q_raw else 0.0
+            qn, q_tokens, q_tokens_list, q_nums, q_latin, q_3grams = _parse_query(q_raw)
+            q_clean_joined = " ".join(q_tokens_list)
+            if len(q_cache) < 100_000:
+                q_cache[q_raw] = (
+                    qn, q_tokens, q_tokens_list, q_nums, q_latin, q_3grams,
+                    q_is_miss, q_has_hidden, q_clean_joined
+                )
+        else:
+            qn, q_tokens, q_tokens_list, q_nums, q_latin, q_3grams, q_is_miss, q_has_hidden, q_clean_joined = cached
 
         ql = float(len(q_clean_joined))
-        tl = float(len(t_clean_joined))
         qw = float(len(q_tokens_list))
-        tw = float(len(t_tokens_list))
 
-        f_q_len[idx] = ql
-        f_t_len[idx] = tl
-        f_q_words[idx] = qw
-        f_t_words[idx] = tw
-        f_len_ratio[idx] = tl / (ql + 1.0)
+        # Collect tokenized titles in this search block for BM25
+        block_size = end - idx
+        block_title_tokens: List[List[str]] = []
+        block_title_sets: List[set[str]] = []
+        df_counts: Counter[str] = Counter()
+        total_dl = 0
 
-        if q_tokens and t_tokens:
-            inter = q_tokens & t_tokens
-            n_inter = float(len(inter))
-            union_len = float(len(q_tokens) + len(t_tokens) - len(inter))
-            f_tok_overlap[idx] = n_inter
-            f_tok_recall[idx] = n_inter / float(len(q_tokens))
-            f_tok_prec[idx] = n_inter / float(len(t_tokens))
-            f_tok_jaccard[idx] = n_inter / union_len if union_len > 0 else 0.0
+        for j in range(idx, end):
+            t_raw = titles[j]
+            t_is_miss = 1.0 if not t_raw else 0.0
+            t_has_hidden = 1.0 if (t_raw and "[скрыто]" in t_raw) else 0.0
 
-            if q_clean_joined and q_clean_joined in t_clean_joined:
-                f_exact_sub[idx] = 1.0
+            f_q_missing[j] = q_is_miss
+            f_t_missing[j] = t_is_miss
+            f_q_hidden[j] = q_has_hidden
+            f_t_hidden[j] = t_has_hidden
 
-            if q_tokens_list[0] in t_tokens:
-                f_first_q_in_t[idx] = 1.0
+            tn = _normalize_text(t_raw)
+            t_tokens_list = _TOKEN_RE.findall(tn)
+            t_tokens = set(t_tokens_list)
+            t_clean_joined = " ".join(t_tokens_list)
 
-            # Prefix/in-order token match fraction
-            pos = 0
-            matched_in_order = 0
-            for qt in q_tokens_list:
-                try:
-                    found = t_tokens_list.index(qt, pos)
-                    matched_in_order += 1
-                    pos = found + 1
-                except ValueError:
-                    pass
-            f_order_match[idx] = matched_in_order / float(len(q_tokens_list))
+            block_title_tokens.append(t_tokens_list)
+            block_title_sets.append(t_tokens)
+            total_dl += len(t_tokens_list)
+            if q_tokens and t_tokens:
+                for qt in q_tokens & t_tokens:
+                    df_counts[qt] += 1
 
-            if q_nums:
-                t_nums = set(_NUM_RE.findall(tn))
-                num_inter = len(q_nums & t_nums)
-                f_num_match_ratio[idx] = num_inter / float(len(q_nums))
-                if t_nums and num_inter == 0:
-                    f_num_mismatch[idx] = 1.0
+            tl = float(len(t_clean_joined))
+            tw = float(len(t_tokens_list))
+            f_q_len[j] = ql
+            f_t_len[j] = tl
+            f_q_words[j] = qw
+            f_t_words[j] = tw
+            f_len_ratio[j] = tl / (ql + 1.0)
+
+            if q_tokens and t_tokens:
+                inter = q_tokens & t_tokens
+                n_inter = float(len(inter))
+                union_len = float(len(q_tokens) + len(t_tokens) - len(inter))
+                f_tok_overlap[j] = n_inter
+                f_tok_recall[j] = n_inter / float(len(q_tokens))
+                f_tok_prec[j] = n_inter / float(len(t_tokens))
+                f_tok_jaccard[j] = n_inter / union_len if union_len > 0 else 0.0
+
+                if q_clean_joined and q_clean_joined in t_clean_joined:
+                    f_exact_sub[j] = 1.0
+
+                if q_tokens_list[0] in t_tokens:
+                    f_first_q_in_t[j] = 1.0
+
+                pos = 0
+                matched_in_order = 0
+                for qt in q_tokens_list:
+                    try:
+                        found = t_tokens_list.index(qt, pos)
+                        matched_in_order += 1
+                        pos = found + 1
+                    except ValueError:
+                        pass
+                f_order_match[j] = matched_in_order / float(len(q_tokens_list))
+
+                if q_nums:
+                    t_nums = set(_NUM_RE.findall(tn))
+                    num_inter = len(q_nums & t_nums)
+                    f_num_match_ratio[j] = num_inter / float(len(q_nums))
+                    if t_nums and num_inter == 0:
+                        f_num_mismatch[j] = 1.0
+                else:
+                    f_num_match_ratio[j] = -1.0
+
+                if q_latin:
+                    t_lat = {t for t in t_tokens if _LATIN_RE.fullmatch(t) and not t.isdigit()}
+                    f_lat_match_ratio[j] = len(q_latin & t_lat) / float(len(q_latin))
+                else:
+                    f_lat_match_ratio[j] = -1.0
+
+                t_3grams = _char_trigrams(t_clean_joined)
+                if q_3grams and t_3grams:
+                    tri_inter = len(q_3grams & t_3grams)
+                    tri_union = len(q_3grams) + len(t_3grams) - tri_inter
+                    f_trigram_jaccard[j] = tri_inter / float(tri_union) if tri_union > 0 else 0.0
             else:
-                f_num_match_ratio[idx] = -1.0
+                f_num_match_ratio[j] = -1.0
+                f_lat_match_ratio[j] = -1.0
 
-            if q_latin:
-                t_lat = {t for t in t_tokens if _LATIN_RE.fullmatch(t) and not t.isdigit()}
-                f_lat_match_ratio[idx] = len(q_latin & t_lat) / float(len(q_latin))
-            else:
-                f_lat_match_ratio[idx] = -1.0
+        # Compute within-search BM25 & IDF-weighted recall
+        if q_tokens and total_dl > 0:
+            avgdl = total_dl / float(block_size)
+            idfs: Dict[str, float] = {}
+            total_idf = 0.0
+            for qt in q_tokens:
+                df_q = df_counts.get(qt, 0)
+                idf = math.log(1.0 + (block_size - df_q + 0.5) / (df_q + 0.5))
+                idfs[qt] = idf
+                total_idf += idf
 
-            t_3grams = _char_trigrams(t_clean_joined)
-            if q_3grams and t_3grams:
-                tri_inter = len(q_3grams & t_3grams)
-                tri_union = len(q_3grams) + len(t_3grams) - tri_inter
-                f_trigram_jaccard[idx] = tri_inter / float(tri_union) if tri_union > 0 else 0.0
-        else:
-            f_num_match_ratio[idx] = -1.0
-            f_lat_match_ratio[idx] = -1.0
+            for local_k in range(block_size):
+                t_list = block_title_tokens[local_k]
+                t_set = block_title_sets[local_k]
+                if not t_set:
+                    continue
+                inter = q_tokens & t_set
+                if not inter:
+                    continue
+                dl = float(len(t_list))
+                norm_factor = k1 * (1.0 - b + b * (dl / avgdl))
+                tf_counts = Counter(t_list)
+                bm25_val = 0.0
+                matched_idf = 0.0
+                for qt in inter:
+                    tf = float(tf_counts[qt])
+                    idf = idfs[qt]
+                    bm25_val += idf * (tf * (k1 + 1.0)) / (tf + norm_factor)
+                    matched_idf += idf
+                f_bm25[idx + local_k] = bm25_val
+                f_idf_recall[idx + local_k] = matched_idf / (total_idf + 1e-6)
+
+        idx = end
 
     return {
         "q_missing": f_q_missing,
@@ -222,6 +266,8 @@ def compute_text_match_features(
         "qt_lat_match_ratio": f_lat_match_ratio,
         "qt_trigram_jaccard": f_trigram_jaccard,
         "qt_first_tok_in_t": f_first_q_in_t,
+        "qt_bm25": f_bm25,
+        "qt_idf_recall": f_idf_recall,
     }
 
 
@@ -264,7 +310,7 @@ def load_raw_dataframe(csv_gz_path: str, is_train: bool = True) -> pd.DataFrame:
 
 
 def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd.DataFrame, List[str]]:
-    """Create tabular, within-search relative, and lexical matching features.
+    """Create tabular, within-search relative, shift-invariant, and lexical matching features.
 
     IMPORTANT: Excludes raw `day`, `search_id`, `item_id`, `target` from feature_cols
     because `day` ranges [0..4] in train and [8..12] in test.
@@ -284,48 +330,60 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
     out["log_age"] = np.log1p(np.clip(age, 0.0, None)).astype(np.float32)
     out["item_age_days"] = age
 
-    # Categoricals (kept as int32; convert to category if desired for LightGBM/CatBoost)
+    # Categoricals
     out["category"] = df["category"].to_numpy(dtype=np.int32)
     out["location_id"] = df["location_id"].to_numpy(dtype=np.int32)
 
     # User & history features
+    uv = df["user_views_7d"].to_numpy(dtype=np.float32)
+    uiv = df["user_item_views_7d"].to_numpy(dtype=np.float32)
+    ulv = df["user_logcat_views_7d"].to_numpy(dtype=np.float32)
+    ulh = df["user_logcat_hours_since_view"].to_numpy(dtype=np.float32)
+    uih = df["user_item_hours_since_view"].to_numpy(dtype=np.float32)
+    uls = df["user_logcat_view_share_7d"].to_numpy(dtype=np.float32)
+    pv = df["price_vs_user_logcat_median_7d"].to_numpy(dtype=np.float32)
+
     out["user_known"] = df["user_known"].to_numpy(dtype=np.float32)
     out["user_history_present"] = df["user_history_present"].to_numpy(dtype=np.float32)
-    out["log_user_views_7d"] = np.log1p(np.clip(df["user_views_7d"].to_numpy(dtype=np.float32), 0.0, None))
-    out["user_item_views_7d"] = df["user_item_views_7d"].to_numpy(dtype=np.float32)
-    out["user_item_seen"] = (df["user_item_views_7d"].fillna(0) > 0).astype(np.float32)
-    out["log_user_logcat_views_7d"] = np.log1p(np.clip(df["user_logcat_views_7d"].to_numpy(dtype=np.float32), 0.0, None))
-    out["user_logcat_view_share_7d"] = df["user_logcat_view_share_7d"].to_numpy(dtype=np.float32)
-    out["user_item_hours_since_view"] = df["user_item_hours_since_view"].to_numpy(dtype=np.float32)
-    out["user_logcat_hours_since_view"] = df["user_logcat_hours_since_view"].to_numpy(dtype=np.float32)
+    out["log_user_views_7d"] = np.log1p(np.clip(uv, 0.0, None))
+    out["user_item_views_7d"] = uiv
+    out["user_item_seen"] = (np.nan_to_num(uiv, nan=0.0) > 0).astype(np.float32)
+    out["log_user_logcat_views_7d"] = np.log1p(np.clip(ulv, 0.0, None))
+    out["user_logcat_view_share_7d"] = uls
+    out["user_item_hours_since_view"] = uih
+    out["user_logcat_hours_since_view"] = ulh
     out["log_user_logcat_median_price"] = np.log1p(
         np.clip(df["user_logcat_median_view_price_7d"].to_numpy(dtype=np.float32), 0.0, None)
     )
-    pv = df["price_vs_user_logcat_median_7d"].to_numpy(dtype=np.float32)
     out["price_vs_user_logcat_median_7d"] = pv
     out["abs_price_vs_user_logcat_median_7d"] = np.abs(pv).astype(np.float32)
 
-    # Interactions
-    out["uiv_share_of_user"] = (
-        df["user_item_views_7d"].fillna(0).to_numpy(dtype=np.float32)
-        / (df["user_views_7d"].fillna(0).to_numpy(dtype=np.float32) + 1.0)
-    ).astype(np.float32)
-    out["item_age_hours_minus_view"] = (
-        age * np.float32(24.0) - df["user_item_hours_since_view"].to_numpy(dtype=np.float32)
-    ).astype(np.float32)
-    out["pctr_x_uiv"] = (pctr * np.log1p(df["user_item_views_7d"].fillna(0).to_numpy(dtype=np.float32))).astype(np.float32)
+    # Shift-invariant user ratios & interactions
+    uiv_0 = np.nan_to_num(uiv, nan=0.0)
+    ulv_0 = np.nan_to_num(ulv, nan=0.0)
+    uv_0 = np.nan_to_num(uv, nan=0.0)
+    out["uiv_share_of_user"] = (uiv_0 / (uv_0 + 1.0)).astype(np.float32)
+    out["uiv_share_of_logcat"] = (uiv_0 / (ulv_0 + 1.0)).astype(np.float32)
+    out["has_logcat_views"] = (ulv_0 > 0).astype(np.float32)
+    out["item_age_hours_minus_view"] = (age * np.float32(24.0) - uih).astype(np.float32)
+    out["pctr_x_uiv"] = (pctr * np.log1p(uiv_0)).astype(np.float32)
+    out["pctr_x_logcat_share"] = (pctr * np.nan_to_num(uls, nan=0.0)).astype(np.float32)
 
     # 2. Within-search context & relative ranking features
-    # Note: search_id rows are contiguous, sort=False preserves exact row order!
-    # Factorizing search_id to int32 makes Pandas groupby ~3-5x faster than string keys.
     sid_codes = pd.factorize(df["search_id"], sort=False)[0]
     counts = np.bincount(sid_codes)
     out["search_size"] = counts[sid_codes].astype(np.float32)
     sid_key = pd.Series(sid_codes, index=df.index)
 
-    # Relative stats for key item-varying features
     grp = out.groupby(sid_key, sort=False)
-    for col in ["pctr", "pctr_logit", "log_price", "log_age", "user_logcat_view_share_7d", "abs_price_vs_user_logcat_median_7d"]:
+    for col in [
+        "pctr",
+        "pctr_logit",
+        "log_price",
+        "log_age",
+        "user_logcat_view_share_7d",
+        "abs_price_vs_user_logcat_median_7d",
+    ]:
         g_col = grp[col]
         mean = g_col.transform("mean").to_numpy(dtype=np.float32)
         std = g_col.transform("std").fillna(0.0).to_numpy(dtype=np.float32)
@@ -341,6 +399,10 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
             span = c_max - c_min
             out[f"{col}_minmax"] = np.where(span > 1e-6, (vals - c_min) / (span + 1e-6), 0.5).astype(np.float32)
 
+    # Shift-invariant relative user_logcat recency within search
+    ulh_min = grp["user_logcat_hours_since_view"].transform("min").to_numpy(dtype=np.float32)
+    out["ulh_diff_search_min"] = (ulh - ulh_min).astype(np.float32)
+
     # Search-level positive price median (excluding price==0 if possible)
     pos_price = out["log_price"].where(out["price_is_zero"] == 0, np.nan)
     pos_med = pos_price.groupby(sid_key, sort=False).transform("median").to_numpy(dtype=np.float32)
@@ -350,7 +412,7 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
     out["pctr_rank_desc"] = grp["pctr"].rank(ascending=False, method="min").to_numpy(dtype=np.float32)
     out["rank_diff_pctr_price"] = (out["pctr_pct_rank"] - out["log_price_pct_rank"]).astype(np.float32)
 
-    # 3. Lexical query-title match features + within-search relative text rank
+    # 3. Lexical query-title match & within-search BM25 features
     if add_text_features:
         txt_dict = compute_text_match_features(
             df["search_id"].tolist(),
@@ -360,9 +422,8 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
         for k, arr in txt_dict.items():
             out[k] = arr
 
-        # Relative text relevance inside the search
         t_grp = out.groupby(sid_key, sort=False)
-        for col in ["qt_tok_jaccard", "qt_tok_recall", "qt_trigram_jaccard"]:
+        for col in ["qt_tok_jaccard", "qt_tok_recall", "qt_trigram_jaccard", "qt_bm25", "qt_idf_recall"]:
             g_col = t_grp[col]
             mean = g_col.transform("mean").to_numpy(dtype=np.float32)
             out[f"{col}_diff_mean"] = (out[col].to_numpy(dtype=np.float32) - mean).astype(np.float32)
