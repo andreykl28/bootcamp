@@ -6,5 +6,5 @@ catboost>=1.2
 xgboost>=2.0
 torch>=2.2
 transformers>=4.40
-sentence-transformers>=2.7
+sentencepiece>=0.2
 tqdm>=4.66

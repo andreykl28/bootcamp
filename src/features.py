@@ -97,15 +97,18 @@ def compute_text_match_features(
 
     k1 = 1.2
     b = 0.75
+    seen_sids: set[str] = set()
 
     idx = 0
     while idx < n:
         sid = search_ids[idx]
+        if sid in seen_sids:
+            raise ValueError("Rows for each search_id must be contiguous.")
+        seen_sids.add(sid)
         end = idx + 1
         while end < n and search_ids[end] == sid:
             end += 1
 
-        # Parse query once per search_id block
         q_raw = queries[idx]
         cached = q_cache.get(q_raw)
         if cached is None:
@@ -124,7 +127,6 @@ def compute_text_match_features(
         ql = float(len(q_clean_joined))
         qw = float(len(q_tokens_list))
 
-        # Collect tokenized titles in this search block for BM25
         block_size = end - idx
         block_title_tokens: List[List[str]] = []
         block_title_sets: List[set[str]] = []
@@ -170,7 +172,8 @@ def compute_text_match_features(
                 f_tok_prec[j] = n_inter / float(len(t_tokens))
                 f_tok_jaccard[j] = n_inter / union_len if union_len > 0 else 0.0
 
-                if q_clean_joined and q_clean_joined in t_clean_joined:
+                # Pad with spaces so partial-token substrings (e.g. "1" in "13") do not match
+                if q_clean_joined and f" {q_clean_joined} " in f" {t_clean_joined} ":
                     f_exact_sub[j] = 1.0
 
                 if q_tokens_list[0] in t_tokens:
@@ -178,13 +181,15 @@ def compute_text_match_features(
 
                 pos = 0
                 matched_in_order = 0
+                t_len_tok = len(t_tokens_list)
                 for qt in q_tokens_list:
-                    try:
-                        found = t_tokens_list.index(qt, pos)
-                        matched_in_order += 1
-                        pos = found + 1
-                    except ValueError:
-                        pass
+                    if pos < t_len_tok and qt in t_tokens:
+                        try:
+                            found = t_tokens_list.index(qt, pos)
+                            matched_in_order += 1
+                            pos = found + 1
+                        except ValueError:
+                            pass
                 f_order_match[j] = matched_in_order / float(len(q_tokens_list))
 
                 if q_nums:
@@ -208,10 +213,9 @@ def compute_text_match_features(
                     tri_union = len(q_3grams) + len(t_3grams) - tri_inter
                     f_trigram_jaccard[j] = tri_inter / float(tri_union) if tri_union > 0 else 0.0
             else:
-                f_num_match_ratio[j] = -1.0
-                f_lat_match_ratio[j] = -1.0
+                f_num_match_ratio[j] = 0.0 if q_nums else -1.0
+                f_lat_match_ratio[j] = 0.0 if q_latin else -1.0
 
-        # Compute within-search BM25 & IDF-weighted recall
         if q_tokens and total_dl > 0:
             avgdl = total_dl / float(block_size)
             idfs: Dict[str, float] = {}
@@ -232,11 +236,10 @@ def compute_text_match_features(
                     continue
                 dl = float(len(t_list))
                 norm_factor = k1 * (1.0 - b + b * (dl / avgdl))
-                tf_counts = Counter(t_list)
                 bm25_val = 0.0
                 matched_idf = 0.0
                 for qt in inter:
-                    tf = float(tf_counts[qt])
+                    tf = float(t_list.count(qt))
                     idf = idfs[qt]
                     bm25_val += idf * (tf * (k1 + 1.0)) / (tf + norm_factor)
                     matched_idf += idf
@@ -310,14 +313,12 @@ def load_raw_dataframe(csv_gz_path: str, is_train: bool = True) -> pd.DataFrame:
 
 
 def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd.DataFrame, List[str]]:
-    """Create tabular, within-search relative, shift-invariant, and lexical matching features.
+    """Build tabular, within-search relative, and lexical matching features (excludes day/IDs/target)."""
+    from src.ranking_utils import ensure_contiguous_groups
 
-    IMPORTANT: Excludes raw `day`, `search_id`, `item_id`, `target` from feature_cols
-    because `day` ranges [0..4] in train and [8..12] in test.
-    """
+    sid_codes = ensure_contiguous_groups(df["search_id"])
     out = pd.DataFrame(index=df.index)
 
-    # 1. Clean base numeric features
     pctr = df["pctr"].to_numpy(dtype=np.float32)
     pctr_clip = np.clip(pctr, 1e-6, 1.0 - 1e-6)
     price = df["price"].to_numpy(dtype=np.float32)
@@ -330,11 +331,9 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
     out["log_age"] = np.log1p(np.clip(age, 0.0, None)).astype(np.float32)
     out["item_age_days"] = age
 
-    # Categoricals
     out["category"] = df["category"].to_numpy(dtype=np.int32)
     out["location_id"] = df["location_id"].to_numpy(dtype=np.int32)
 
-    # User & history features
     uv = df["user_views_7d"].to_numpy(dtype=np.float32)
     uiv = df["user_item_views_7d"].to_numpy(dtype=np.float32)
     ulv = df["user_logcat_views_7d"].to_numpy(dtype=np.float32)
@@ -358,7 +357,6 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
     out["price_vs_user_logcat_median_7d"] = pv
     out["abs_price_vs_user_logcat_median_7d"] = np.abs(pv).astype(np.float32)
 
-    # Shift-invariant user ratios & interactions
     uiv_0 = np.nan_to_num(uiv, nan=0.0)
     ulv_0 = np.nan_to_num(ulv, nan=0.0)
     uv_0 = np.nan_to_num(uv, nan=0.0)
@@ -369,8 +367,6 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
     out["pctr_x_uiv"] = (pctr * np.log1p(uiv_0)).astype(np.float32)
     out["pctr_x_logcat_share"] = (pctr * np.nan_to_num(uls, nan=0.0)).astype(np.float32)
 
-    # 2. Within-search context & relative ranking features
-    sid_codes = pd.factorize(df["search_id"], sort=False)[0]
     counts = np.bincount(sid_codes)
     out["search_size"] = counts[sid_codes].astype(np.float32)
     sid_key = pd.Series(sid_codes, index=df.index)
@@ -390,29 +386,29 @@ def build_features(df: pd.DataFrame, add_text_features: bool = True) -> Tuple[pd
         c_max = g_col.transform("max").to_numpy(dtype=np.float32)
         c_min = g_col.transform("min").to_numpy(dtype=np.float32)
         vals = out[col].to_numpy(dtype=np.float32)
+        is_na = np.isnan(vals)
 
         out[f"{col}_diff_mean"] = (vals - mean).astype(np.float32)
         out[f"{col}_diff_max"] = (vals - c_max).astype(np.float32)
-        out[f"{col}_zscore"] = np.where(std > 1e-6, (vals - mean) / (std + 1e-6), 0.0).astype(np.float32)
+        z = np.where(std > 1e-6, (vals - mean) / np.where(std > 1e-6, std, 1.0), 0.0)
+        out[f"{col}_zscore"] = np.where(is_na, np.nan, z).astype(np.float32)
         out[f"{col}_pct_rank"] = g_col.rank(pct=True, method="average", na_option="keep").to_numpy(dtype=np.float32)
         if col in ("pctr", "log_price"):
             span = c_max - c_min
-            out[f"{col}_minmax"] = np.where(span > 1e-6, (vals - c_min) / (span + 1e-6), 0.5).astype(np.float32)
+            mm = np.where(span > 1e-6, (vals - c_min) / np.where(span > 1e-6, span, 1.0), 0.5)
+            out[f"{col}_minmax"] = np.where(is_na, np.nan, mm).astype(np.float32)
 
-    # Shift-invariant relative user_logcat recency within search
+    # Relative recency inside search cancels the 7d user-history shift between train and test
     ulh_min = grp["user_logcat_hours_since_view"].transform("min").to_numpy(dtype=np.float32)
     out["ulh_diff_search_min"] = (ulh - ulh_min).astype(np.float32)
 
-    # Search-level positive price median (excluding price==0 if possible)
     pos_price = out["log_price"].where(out["price_is_zero"] == 0, np.nan)
     pos_med = pos_price.groupby(sid_key, sort=False).transform("median").to_numpy(dtype=np.float32)
     out["log_price_diff_pos_median"] = (out["log_price"].to_numpy(dtype=np.float32) - pos_med).astype(np.float32)
 
-    # Exact rank of pctr descending (1 = highest pctr in search)
     out["pctr_rank_desc"] = grp["pctr"].rank(ascending=False, method="min").to_numpy(dtype=np.float32)
     out["rank_diff_pctr_price"] = (out["pctr_pct_rank"] - out["log_price_pct_rank"]).astype(np.float32)
 
-    # 3. Lexical query-title match & within-search BM25 features
     if add_text_features:
         txt_dict = compute_text_match_features(
             df["search_id"].tolist(),
