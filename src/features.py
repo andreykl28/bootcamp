@@ -362,12 +362,12 @@ def _weighted_pos_price_diff(
     return np.where(has_w, log_price - w_mean, np.nan).astype(np.float32)
 
 
-def build_features(
+def build_feature_arrays(
     df: pd.DataFrame,
     add_text_features: bool = True,
     include_raw_history: bool = True,
-) -> Tuple[pd.DataFrame, List[str]]:
-    """Build tabular, within-search relative, and lexical matching features without DataFrame fragmentation."""
+) -> Dict[str, np.ndarray]:
+    """Build tabular, within-search relative, and lexical feature arrays as a flat dict."""
     from src.ranking_utils import ensure_contiguous_groups
 
     sid_codes = ensure_contiguous_groups(df["search_id"])
@@ -429,11 +429,7 @@ def build_features(
     counts = np.bincount(sid_codes)
     cols["search_size"] = counts[sid_codes].astype(np.float32)
 
-    # Assemble base DataFrame cleanly once for fast groupby operations
-    base_df = pd.DataFrame(cols, index=df.index)
     sid_key = pd.Series(sid_codes, index=df.index)
-    grp = base_df.groupby(sid_key, sort=False)
-
     rel_cols: Dict[str, np.ndarray] = {}
     for col in [
         "pctr",
@@ -443,12 +439,13 @@ def build_features(
         "user_logcat_view_share_7d",
         "abs_price_vs_user_logcat_median_7d",
     ]:
-        g_col = grp[col]
+        vals = cols[col]
+        s_col = pd.Series(vals, index=df.index)
+        g_col = s_col.groupby(sid_key, sort=False)
         mean = g_col.transform("mean").to_numpy(dtype=np.float32)
         std = g_col.transform("std").fillna(0.0).to_numpy(dtype=np.float32)
         c_max = g_col.transform("max").to_numpy(dtype=np.float32)
         c_min = g_col.transform("min").to_numpy(dtype=np.float32)
-        vals = cols[col]
         is_na = np.isnan(vals)
 
         rel_cols[f"{col}_diff_mean"] = (vals - mean).astype(np.float32)
@@ -463,29 +460,32 @@ def build_features(
         if col == "pctr":
             rel_cols["pctr_ratio_top1"] = (vals / (c_max + np.float32(1e-4))).astype(np.float32)
 
-    # Shift-invariant relative recency & top-logcat flag inside search
-    ulh_series = pd.Series(ulh, index=df.index)
-    ulh_min = ulh_series.groupby(sid_key, sort=False).transform("min").to_numpy(dtype=np.float32)
+    ulh_min = pd.Series(ulh, index=df.index).groupby(sid_key, sort=False).transform("min").to_numpy(dtype=np.float32)
     rel_cols["ulh_diff_search_min"] = (ulh - ulh_min).astype(np.float32)
 
-    ulv_series = pd.Series(ulv_0, index=df.index)
-    ulv_max = ulv_series.groupby(sid_key, sort=False).transform("max").to_numpy(dtype=np.float32)
+    ulv_max = pd.Series(ulv_0, index=df.index).groupby(sid_key, sort=False).transform("max").to_numpy(dtype=np.float32)
     rel_cols["user_logcat_is_top"] = ((ulv_0 > 0) & (ulv_0 >= ulv_max - 1e-6)).astype(np.float32)
 
-    pv_series = pd.Series(pv, index=df.index)
     rel_cols["price_vs_user_logcat_median_7d_pct_rank"] = (
-        pv_series.groupby(sid_key, sort=False).rank(pct=True, method="average", na_option="keep").to_numpy(dtype=np.float32)
+        pd.Series(pv, index=df.index)
+        .groupby(sid_key, sort=False)
+        .rank(pct=True, method="average", na_option="keep")
+        .to_numpy(dtype=np.float32)
     )
 
-    pos_price = base_df["log_price"].where(base_df["price_is_zero"] == 0, np.nan)
+    pos_price = pd.Series(np.where(is_zero_price, np.nan, log_price), index=df.index)
     pos_med = pos_price.groupby(sid_key, sort=False).transform("median").to_numpy(dtype=np.float32)
     rel_cols["log_price_diff_pos_median"] = (log_price - pos_med).astype(np.float32)
     rel_cols["log_price_diff_pctr_weighted"] = _weighted_pos_price_diff(log_price, is_zero_price, pctr, sid_codes)
 
-    rel_cols["pctr_rank_desc"] = grp["pctr"].rank(ascending=False, method="min").to_numpy(dtype=np.float32)
+    rel_cols["pctr_rank_desc"] = (
+        pd.Series(pctr, index=df.index)
+        .groupby(sid_key, sort=False)
+        .rank(ascending=False, method="min")
+        .to_numpy(dtype=np.float32)
+    )
     rel_cols["rank_diff_pctr_price"] = (rel_cols["pctr_pct_rank"] - rel_cols["log_price_pct_rank"]).astype(np.float32)
-
-    parts = [base_df, pd.DataFrame(rel_cols, index=df.index)]
+    cols.update(rel_cols)
 
     if add_text_features:
         txt_dict = compute_text_match_features(
@@ -493,18 +493,29 @@ def build_features(
             df["query"].tolist(),
             df["title"].tolist(),
         )
-        txt_df = pd.DataFrame(txt_dict, index=df.index)
-        t_grp = txt_df.groupby(sid_key, sort=False)
-        txt_rel: Dict[str, np.ndarray] = {}
+        cols.update(txt_dict)
         for col in ["qt_tok_jaccard", "qt_tok_recall", "qt_trigram_jaccard", "qt_bm25", "qt_idf_recall"]:
-            g_col = t_grp[col]
+            g_col = pd.Series(txt_dict[col], index=df.index).groupby(sid_key, sort=False)
             mean = g_col.transform("mean").to_numpy(dtype=np.float32)
-            txt_rel[f"{col}_diff_mean"] = (txt_dict[col] - mean).astype(np.float32)
-            txt_rel[f"{col}_pct_rank"] = g_col.rank(pct=True, method="average").to_numpy(dtype=np.float32)
-        txt_rel["log_price_diff_bm25_weighted"] = _weighted_pos_price_diff(
+            cols[f"{col}_diff_mean"] = (txt_dict[col] - mean).astype(np.float32)
+            cols[f"{col}_pct_rank"] = g_col.rank(pct=True, method="average").to_numpy(dtype=np.float32)
+        cols["log_price_diff_bm25_weighted"] = _weighted_pos_price_diff(
             log_price, is_zero_price, txt_dict["qt_bm25"], sid_codes
         )
-        parts.extend([txt_df, pd.DataFrame(txt_rel, index=df.index)])
 
-    out = pd.concat(parts, axis=1)
+    return cols
+
+
+def build_features(
+    df: pd.DataFrame,
+    add_text_features: bool = True,
+    include_raw_history: bool = True,
+) -> Tuple[pd.DataFrame, List[str]]:
+    """Build tabular, within-search relative, and lexical matching features as a DataFrame."""
+    cols = build_feature_arrays(
+        df,
+        add_text_features=add_text_features,
+        include_raw_history=include_raw_history,
+    )
+    out = pd.DataFrame(cols, index=df.index)
     return out, list(out.columns)

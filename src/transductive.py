@@ -32,17 +32,11 @@ def _split_item_popularity(
     return log_imp_rate, diff_search, pct_rank
 
 
-def add_transductive_features(
+def compute_transductive_arrays(
     train_raw: pd.DataFrame,
     test_raw: pd.DataFrame,
-    X_train: pd.DataFrame,
-    X_test: pd.DataFrame,
-) -> Tuple[pd.DataFrame, pd.DataFrame, List[str]]:
-    """Compute target-free aggregate features across train and test without fragmenting DataFrames.
-
-    Uses only feature columns (search_id, item_id, category, location_id, price, item_age_days, pctr).
-    Never touches `target` or `day`.
-    """
+) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+    """Compute target-free aggregate arrays across train and test as flat dicts (zero concat copies)."""
     n_tr = len(train_raw)
     n_tot = n_tr + len(test_raw)
 
@@ -167,7 +161,6 @@ def add_transductive_features(
         "log_price_vs_catloc_median": np.where(is_zero, np.nan, lp - blended_cl_med).astype(np.float32),
     }
 
-    added_names = list(new_cols.keys())
     tr_extra = {}
     te_extra = {}
     for name, arr in new_cols.items():
@@ -175,6 +168,18 @@ def add_transductive_features(
         tr_extra[name] = arr[:n_tr]
         te_extra[name] = arr[n_tr:]
 
+    return tr_extra, te_extra
+
+
+def add_transductive_features(
+    train_raw: pd.DataFrame,
+    test_raw: pd.DataFrame,
+    X_train: pd.DataFrame,
+    X_test: pd.DataFrame,
+) -> Tuple[pd.DataFrame, pd.DataFrame, List[str]]:
+    """Compute target-free aggregate features across train and test without fragmenting DataFrames."""
+    tr_extra, te_extra = compute_transductive_arrays(train_raw, test_raw)
+    added_names = list(tr_extra.keys())
     X_train_out = pd.concat([X_train, pd.DataFrame(tr_extra, index=X_train.index)], axis=1)
     X_test_out = pd.concat([X_test, pd.DataFrame(te_extra, index=X_test.index)], axis=1)
     return X_train_out, X_test_out, added_names
