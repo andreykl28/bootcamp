@@ -2,7 +2,12 @@
 
 Решение задачи ранжирования объявлений в поисковой выдаче Avito ([репозиторий](https://github.com/andreykl28/bootcamp)). Здесь находятся скрипты для расчёта признаков, обучения моделей, инференса, упаковки ответа и ноутбуки для запуска в Google Colab.
 
-> **Где всё запускается:** локально без установки ML-библиотек запускаются pure-Python тесты метрики (`tests/test_metrics.py`). Расчёт эмбеддингов, обучение cross-encoder и ансамблей выполняются в Google Colab (Tesla T4) с данными на Google Drive. Зафиксированные результаты v1: `Day 4 Baseline = 0.285615`, `5-fold LODO OOF = 0.319147`, `Stepik LB = 0.38984282` (10 466 выдач).
+> **Где всё запускается:** локально без установки ML-библиотек запускаются pure-Python тесты метрики (`tests/test_metrics.py`). Расчёт эмбеддингов, обучение cross-encoder и ансамблей выполняются в Google Colab (Tesla T4) с данными на Google Drive. Зафиксированные результаты (5-fold LODO OOF / Stepik LB по 10 466 выдачам):
+> - `pctr` baseline: `OOF = 0.274857` (Day 4: `0.263564`)
+> - `LightGBM LambdaRank` (baseline, Day 4 holdout): `0.285615`
+> - `v1` (`rubert-tiny2` + 4 модели): `OOF = 0.319156`, `Stepik LB = 0.30984282`
+> - `v2` (`rubert-tiny2` + `multilingual-e5-small` + Top-20 Listwise Cross-Encoder + 5 моделей): `OOF = 0.320860`, **`Stepik LB = 0.31351916`**
+> - `v1 + v2` blend (9 моделей): `OOF = 0.320909`, `Stepik LB = 0.31348342`
 
 ## Задача и метрика
 
